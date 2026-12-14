@@ -309,14 +309,31 @@ benchmark.py run --run-dir <new-run>
 
 `retest` 仅接受 fixed-evidence 父批次，只准备新批次，沿用原题、摘录、指令和 gold，默认每组 5 次，可覆盖模型与档位。父批次须已评分并生成报告。价格快照须重新核对，不传时标未知。父批次统计单独嵌入新报告，不复制全部私有历史答案、不合并抽样；环境变化会提示。工程代理模式重测使用新 `prepare`、源码快照与独立工作区，见 [工程代理执行](agentic.md)。
 
+### 多评委独立匿名盲评（Panel）
+
+需要多名模型评委独立盲评同一批封存答案时，使用 `panel-*` 命令（评委列表无内置默认，必须由用户通过 `--judges <JSON>` 或可重复的 `--judge <model[:effort][@backend][=label]>` 显式指定；省略 `:effort` 时同样按 `max > xhigh > high` 解析）：
+
+```text
+benchmark.py panel-prepare --run-dirs <run-1> <run-2> ... --panel-dir <new-panel-dir> --judge gpt-6.3-astra:max@codex="6.3 Astra Max" --judge gemini-4-neon-xhigh:xhigh@antigravity="Neon XHigh" [--packet-root <opaque-root>] [--condition-filter <json>]
+benchmark.py panel-run-cli --panel-dir <panel-dir> [--judge <judge-id>] [--topics <topic> ...] [--no-parallel] [--agy <agy-exe>]
+benchmark.py panel-import-seals --panel-dir <panel-dir> --run-dirs <run-1> ... --judge <spec> --seals-dir <independent-seals> --mappings-dir <private-mappings> [--sessions-dir <sessions>] [--condition-filter <json>]
+benchmark.py panel-status --panel-dir <panel-dir>
+benchmark.py panel-validate --panel-dir <panel-dir>
+```
+
+`panel-prepare` 为每个 `(judge, topic)` 生成独立随机匿名编号和独立匿名包（默认放在 `panel-dir` 外的隔离随机目录，或在 `--packet-root` 下创建），不共享私有映射，不写入来源模型身份或历史分数，并记录原始批次文件指纹用于后续不可变校验。Antigravity CLI 评委可用 `panel-run-cli` 并发执行并生成工具访问审计 `access-audit.json`；Codex / App 评委在全新对话中打开对应匿名包并执行 `review_io.py check / seal`；已有独立封存的 `fresh-topic-blind` 目录可用 `panel-import-seals` 零推理导入。
+
+`panel-validate` 只有在全部 `(judge, topic)` 均独立封存后才会写入硬边界文件 `panel-seal.json`，随后做原文摘录回溯、全量 V3 规则复验、原始批次文件未改校验，以及精确十进制多评委综合均值、最高/最低分、极差（`spread >= 3` 或错/漏判定不一致标为高分歧）与同源评委标记，最终输出 `panel-scores.json` 和 `panel-validation.json`。
+
 ## 已有批次离线比较
 
 ```text
 benchmark.py compare --run-dirs <sealed-run> --output <new-directory>
 benchmark.py compare --run-dirs <run-a> <run-b> --output <new-directory> --models <model-id> <model-id> --assessment <assessment.json>
+benchmark.py compare --run-dirs <run-a> <run-b> --output <new-directory> --panel-scores <panel-scores.json> [--source-judge-id <judge-id>]
 ```
 
-该命令只读取已有封存输入、答案、评分及性能，不发起模型调用、不调用会回写来源的 `report / validate`。输出必须为独立新目录；`--models` 使用精确 model ID，不传则保留全部模型。`--assessment` 沿用 `conclusion / evidence / limitations` 格式，不提供时使用中性说明。输入范围、比较口径、图表与校验文件见 [离线综合报告](comparison.md)。
+该命令只读取已有封存输入、答案、评分及性能，不发起模型调用、不调用会回写来源的 `report / validate`。输出必须为独立新目录；`--models` 使用精确 model ID，不传则保留全部模型。传 `--panel-scores` 时按 `attempt_identity`（及唯一 `(case_id, rubric_sha256, answer_sha256)` 回退）叠加多评委评分，不覆盖原封存单评委记录；若只对部分批次做了多评委补评，可用 `--source-judge-id` 把其余历史批次的原封存评分归到对应评委页签下（未传时单独归入“原封存评分”）。`--assessment` 沿用 `conclusion / evidence / limitations` 格式，不提供时使用中性说明。输入范围、比较口径、矩阵主报告与校验文件见 [离线综合报告](comparison.md)。
 
 ## 维护验证
 

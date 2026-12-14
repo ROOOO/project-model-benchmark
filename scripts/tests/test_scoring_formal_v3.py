@@ -107,9 +107,15 @@ class FormalV3OfflineTests(unittest.TestCase):
             self.assertNotIn("readability", header)
             self.assertIn("quality_delta", header)
         matrix = (output / "matrix.html").read_text(encoding="utf-8")
+        self.assertEqual((output / "report.html").read_text(encoding="utf-8"), matrix)
+        self.assertTrue((output / "detail.html").is_file())
         self.assertIn("V3 四题紧凑评分报告", matrix)
-        self.assertIn("V2 89.00 · Δ-1.80", matrix)
-        self.assertIn("不代表模型能力变化", matrix)
+        self.assertIn('class="score">87.20', matrix)
+        self.assertIn("最终分 · 时长（min）", matrix)
+        self.assertNotIn("显示历史对照", matrix)
+        overview_row = core.read(output / "question-overview.json")["rows"][0]
+        self.assertEqual(overview_row["previous_quality_mean"], 89)
+        self.assertEqual(overview_row["quality_delta_mean"], -1.8)
         self.assertNotIn("V4", matrix)
         self.assertNotIn("表达20", matrix)
         source_dir = output / "sources" / data["source_batches"][0]["id"]

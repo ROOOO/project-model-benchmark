@@ -150,11 +150,15 @@ class SelectedRegradeV3Tests(unittest.TestCase):
         self.assertEqual((exported_source / "evaluation/previous-summary.json").read_bytes(),
                          (source / "summary.json").read_bytes())
         matrix = (self.base / "comparison/matrix.html").read_text(encoding="utf-8")
-        self.assertIn("最终分 / 分钟", matrix)
+        report = (self.base / "comparison/report.html").read_text(encoding="utf-8")
+        self.assertEqual(report, matrix)
+        self.assertTrue((self.base / "comparison/detail.html").is_file())
+        self.assertIn("最终分 · 时长（min）", matrix)
         self.assertIn('class="score">89.0', matrix)
-        self.assertIn("错 1/1 · 漏 0/1", matrix)
+        self.assertIn("错 1/1", matrix)
         self.assertIn("原则扣分", matrix)
-        self.assertNotIn("<script", matrix)
+        self.assertIn('id="matrix-data"', matrix)
+        self.assertNotIn("<script src=", matrix)
         self.assertEqual(snapshot(source), before)
 
 

@@ -101,6 +101,34 @@ def parser():
     comparison.add_argument("--condition-filter", help="JSON list of exact model/effort/service_tier selections; offline only")
     comparison.add_argument("--assessment", help="JSON with conclusion, evidence and limitations; omitted uses neutral notes")
     comparison.add_argument("--estimate-answer-tps", action="store_true", help="Estimate final text TPS with a pinned, preloaded local o200k_base proxy")
+    comparison.add_argument("--panel-scores", help="Validated multi-judge panel-scores.json overlay; offline only")
+    comparison.add_argument("--source-judge-id", help="Optional judge ID in --panel-scores to attribute non-overlaid historical source grades")
+    panel_prepare = sub.add_parser("panel-prepare", help="Prepare independent anonymous packets for multiple judges; no inference")
+    panel_prepare.add_argument("--run-dirs", nargs="+", required=True)
+    panel_prepare.add_argument("--panel-dir", required=True)
+    panel_prepare.add_argument("--judges", help="JSON list of judge configurations")
+    panel_prepare.add_argument("--judge", action="append", help="Repeatable model[:effort][@backend][=label] judge spec")
+    panel_prepare.add_argument("--packet-root", help="Optional opaque root outside panel-dir for anonymous packets")
+    panel_prepare.add_argument("--condition-filter", help="Optional exact condition filter JSON")
+    panel_prepare.add_argument("--agy", help="Optional agy CLI binary for Antigravity judge effort resolution")
+    panel_run = sub.add_parser("panel-run-cli", help="Run pending Antigravity CLI judge packets in a panel")
+    panel_run.add_argument("--panel-dir", required=True)
+    panel_run.add_argument("--judge", help="Optional single judge ID to run")
+    panel_run.add_argument("--topics", nargs="*", help="Optional topic subset")
+    panel_run.add_argument("--no-parallel", action="store_true", help="Run topic sessions sequentially")
+    panel_run.add_argument("--agy", help="Optional agy CLI binary")
+    panel_import = sub.add_parser("panel-import-seals", help="Import already sealed fresh-topic-blind judgments into a panel; no inference")
+    panel_import.add_argument("--panel-dir", required=True)
+    panel_import.add_argument("--run-dirs", nargs="+", required=True)
+    panel_import.add_argument("--judge", required=True, help="Single judge spec model[:effort][@backend][=label]")
+    panel_import.add_argument("--seals-dir", required=True)
+    panel_import.add_argument("--mappings-dir", required=True)
+    panel_import.add_argument("--sessions-dir", help="Optional sanitized sessions directory for audit metadata")
+    panel_import.add_argument("--condition-filter", help="Optional exact condition filter JSON")
+    panel_validate = sub.add_parser("panel-validate", help="Validate all panel judge seals and generate panel-scores.json; no inference")
+    panel_validate.add_argument("--panel-dir", required=True)
+    panel_status_cmd = sub.add_parser("panel-status", help="Inspect panel sealing progress; no inference")
+    panel_status_cmd.add_argument("--panel-dir", required=True)
     adoption = sub.add_parser("adopt-smoke", help="Reuse verified capability checks across identical study environments; no inference")
     adoption.add_argument("--run-dir", required=True)
     adoption.add_argument("--source", required=True)
@@ -243,12 +271,43 @@ def main(argv=None):
     elif args.command == "validate-topic":
         from fresh_blind import check_topic_seal
         value = check_topic_seal(args.packet, args.expected_input_seal_sha256, args.private_mapping)
+    elif args.command.startswith("panel-"):
+        import judge_panel
+        if args.command == "panel-prepare":
+            agy_cat = None
+            if args.agy:
+                import antigravity as agy
+                agy_cat = agy.catalog(agy.discover_binary(args.agy))["models"]
+            judges = judge_panel.parse_judges(judges_path=args.judges, judge_specs=args.judge, agy_catalog=agy_cat)
+            value = judge_panel.panel_prepare(
+                args.run_dirs, args.panel_dir, judges,
+                packet_root=args.packet_root, condition_filter=args.condition_filter,
+            )
+        elif args.command == "panel-run-cli":
+            value = judge_panel.panel_run_cli(
+                args.panel_dir, judge_id=args.judge, topics=args.topics,
+                parallel=not args.no_parallel, binary=args.agy,
+            )
+        elif args.command == "panel-import-seals":
+            judge = judge_panel.parse_judges(judge_specs=[args.judge])[0]
+            value = judge_panel.panel_import_seals(
+                args.panel_dir, args.run_dirs, judge, args.seals_dir, args.mappings_dir,
+                sessions_dir=args.sessions_dir, condition_filter=args.condition_filter,
+            )
+        elif args.command == "panel-validate":
+            value = judge_panel.panel_validate(args.panel_dir)
+        else:
+            value = judge_panel.panel_status(args.panel_dir)
     elif args.command == "compare":
         options = {}
         if args.estimate_answer_tps:
             options["estimate_answer_tps"] = True
         if args.condition_filter:
             options["condition_filter"] = args.condition_filter
+        if args.panel_scores:
+            options["panel_scores"] = args.panel_scores
+        if args.source_judge_id:
+            options["source_judge_id"] = args.source_judge_id
         value = compare(args.run_dirs, args.output, args.models, args.assessment, **options)
     elif args.command == "adopt-smoke":
         from agentic_runtime import adopt_capability

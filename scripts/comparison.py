@@ -1,6 +1,7 @@
 """Read-only cross-run comparisons with explicit scoring and sampling provenance."""
 from __future__ import annotations
 
+from decimal import Decimal
 import csv
 import io
 import json
@@ -9,7 +10,7 @@ import shutil
 import zipfile
 
 from core import (METRICS, V3_METRICS, check_inputs, check_sensitive, condition_filter_keys, digest,
-                  distribution, evaluation_schedule, inside, now, numeric, read, require, scoring_gold,
+                  distribution, evaluation_schedule, inside, now, numeric, principle_score, read, require, scoring_gold,
                   scoring_weights, score_sum, sha, three_dimension_scoring, write)
 from final_tps import ESTIMATE_FIELDS, estimate_final_tps, load_proxy_estimator
 from compact import compact_artifacts
@@ -133,7 +134,232 @@ def _source_id(index, root):
     return f"source-{index:03d}-{digest(str(root))[:8]}"
 
 
-def build_data(run_dirs, models=None, assessment=None, *, final_tps=None, condition_filter=None):
+def _dim_totals_from_score(score, gold):
+    totals = {"accuracy": Decimal(0), "coverage": Decimal(0), "insight": Decimal(0)}
+    for item in gold["rubric"]:
+        if item["dimension"] in totals:
+            totals[item["dimension"]] += Decimal(str(score["points"][item["id"]]))
+    return {k: float(v) for k, v in totals.items()}
+
+
+def _attach_panel_scores(data, panel_scores_path, source_judge_id=None):
+    """Attach validated multi-judge scores onto comparison-data without mutating primary sampling metrics."""
+    from judge_panel import DISAGREEMENT_SPREAD_THRESHOLD, model_family
+    panel = read(panel_scores_path) if isinstance(panel_scores_path, (str, Path)) else panel_scores_path
+    require(isinstance(panel, dict) and panel.get("schema_version") == 1
+            and isinstance(panel.get("judges"), list) and bool(panel["judges"])
+            and isinstance(panel.get("by_attempt"), dict),
+            "Invalid panel-scores.json format")
+    judges = list(panel["judges"])
+    judge_ids = [j["id"] for j in judges]
+    require(len(set(judge_ids)) == len(judge_ids), "Duplicate judge IDs in panel-scores")
+
+    by_attempt = panel["by_attempt"]
+    by_hash_key = {}
+    for aid, entry in by_attempt.items():
+        hkey = (
+            entry.get("case_id"),
+            entry.get("rubric_sha256"),
+            entry.get("answer_sha256"),
+            entry.get("model"),
+            entry.get("effort"),
+            entry.get("service_tier", "default"),
+            entry.get("slot_id"),
+            entry.get("relative_result"),
+        )
+        by_hash_key.setdefault(hkey, []).append((aid, entry))
+
+    source_judge_id = source_judge_id or panel.get("source_judge_id")
+    if source_judge_id is not None:
+        require(source_judge_id in judge_ids, "panel source_judge_id must match a declared judge")
+
+    case_by_id = {c["id"]: c for c in data["cases"]}
+    matched_attempts = set()
+    need_source_fallback = False
+
+    for row in data["samples"]:
+        if not (row.get("selected") and row.get("valid") and row.get("status") == "completed"):
+            continue
+        case = case_by_id[row["case"]]
+        entry = by_attempt.get(row["attempt_identity"])
+        if entry is None:
+            hkey = (
+                case["case_id"],
+                case["rubric_sha256"],
+                row["answer_sha256"],
+                row["model"],
+                row["effort"],
+                row.get("service_tier", "default"),
+                row.get("slot_id"),
+                row.get("relative_result"),
+            )
+            candidates = [e for aid, e in by_hash_key.get(hkey, []) if aid not in matched_attempts]
+            if len(candidates) == 1:
+                entry = candidates[0]
+        if entry is not None:
+            require(entry["answer_sha256"] == row["answer_sha256"]
+                    and entry["case_id"] == case["case_id"]
+                    and entry["rubric_sha256"] == case["rubric_sha256"],
+                    f"Panel score identity mismatch for {row['attempt_identity']}")
+            matched_attempts.add(entry["attempt_identity"])
+            row["judge_scores"] = {
+                jid: {
+                    "judge_id": jid,
+                    "anonymous_label": jval["anonymous_label"],
+                    "quality": jval["stats"]["quality"],
+                    "raw_quality": jval["stats"]["raw_quality"],
+                    "principle_penalty": jval["stats"]["principle_penalty"],
+                    "quality_cap": jval["stats"]["quality_cap"],
+                    "errors": jval["stats"]["errors"],
+                    "omissions": jval["stats"]["omissions"],
+                    "weighted_error_rate": jval["stats"]["weighted_error_rate"],
+                    "weighted_omission_rate": jval["stats"]["weighted_omission_rate"],
+                    "dims": jval["dims"],
+                    "issue_count": len(jval["score"]["issues"]),
+                }
+                for jid, jval in entry["judges"].items()
+            }
+            if row["attempt_identity"] in data["grading_details"]:
+                data["grading_details"][row["attempt_identity"]]["judge_scores"] = {
+                    jid: {
+                        "judge_id": jid,
+                        "anonymous_label": jval["anonymous_label"],
+                        "stats": jval["stats"],
+                        "dims": jval["dims"],
+                        "points": jval["score"]["points"],
+                        "notes": jval["score"]["notes"],
+                        "issues": jval["score"]["issues"],
+                        "checks": jval["score"]["checks"],
+                        "presentation_notes": jval["score"].get("presentation_notes", []),
+                        "review_notes": jval["score"].get("review_notes", []),
+                    }
+                    for jid, jval in entry["judges"].items()
+                }
+            row["judge_consensus"] = entry["consensus"]
+        else:
+            fallback_id = source_judge_id or "source-sealed"
+            if fallback_id == "source-sealed":
+                need_source_fallback = True
+            detail = data["grading_details"].get(row["attempt_identity"], {}).get("scores")
+            dims = {k: row.get(k) for k in ("accuracy", "coverage", "insight") if row.get(k) is not None}
+            row["judge_scores"] = {
+                fallback_id: {
+                    "judge_id": fallback_id,
+                    "anonymous_label": row.get("anonymous_id"),
+                    "quality": row.get("quality"),
+                    "raw_quality": row.get("raw_quality"),
+                    "principle_penalty": row.get("principle_penalty", 0),
+                    "quality_cap": row.get("quality_cap", 100),
+                    "errors": row.get("errors", 0),
+                    "omissions": row.get("omissions", 0),
+                    "weighted_error_rate": row.get("weighted_error_rate", 0.0),
+                    "weighted_omission_rate": row.get("weighted_omission_rate", 0.0),
+                    "dims": dims,
+                    "issue_count": len((detail or {}).get("issues", [])),
+                }
+            }
+            if row["attempt_identity"] in data["grading_details"]:
+                data["grading_details"][row["attempt_identity"]]["judge_scores"] = {
+                    fallback_id: {
+                        "judge_id": fallback_id,
+                        "anonymous_label": row.get("anonymous_id"),
+                        "stats": {
+                            "quality": row.get("quality"),
+                            "raw_quality": row.get("raw_quality"),
+                            "principle_penalty": row.get("principle_penalty", 0),
+                            "quality_cap": row.get("quality_cap", 100),
+                            "errors": row.get("errors", 0),
+                            "omissions": row.get("omissions", 0),
+                            "weighted_error_rate": row.get("weighted_error_rate", 0.0),
+                            "weighted_omission_rate": row.get("weighted_omission_rate", 0.0),
+                            "principle_groups": row.get("principle_groups", []),
+                        },
+                        "dims": dims,
+                        "points": (detail or {}).get("points", {}),
+                        "notes": (detail or {}).get("notes", {}),
+                        "issues": (detail or {}).get("issues", []),
+                        "checks": (detail or {}).get("checks", {}),
+                        "presentation_notes": row.get("presentation_notes", []),
+                        "review_notes": (detail or {}).get("review_notes", []),
+                    }
+                }
+            cand_family = model_family(row["model"])
+            fallback_judge = next((j for j in judges if j["id"] == fallback_id), None)
+            self_ids = [fallback_id] if (fallback_judge and fallback_judge.get("family") == cand_family) else []
+            row["judge_consensus"] = {
+                "judge_count": 1,
+                "quality_mean": row.get("quality"),
+                "quality_min": row.get("quality"),
+                "quality_max": row.get("quality"),
+                "quality_spread": 0.0,
+                "dims_mean": dims,
+                "any_error": (row.get("errors") or 0) > 0,
+                "all_error": (row.get("errors") or 0) > 0,
+                "any_omission": (row.get("omissions") or 0) > 0,
+                "all_omission": (row.get("omissions") or 0) > 0,
+                "error_disagreement": False,
+                "omission_disagreement": False,
+                "high_disagreement": False,
+                "self_judge_ids": self_ids,
+            }
+
+    require(len(matched_attempts) > 0, "Panel scores did not match any valid sample in comparison")
+    panel_judges = list(judges)
+    if need_source_fallback:
+        panel_judges.append({
+            "id": "source-sealed",
+            "label": "原封存评分",
+            "model": "source-sealed",
+            "effort": "n/a",
+            "backend": "sealed",
+            "family": "unknown",
+        })
+
+    # Recompute pairwise offsets & high-disagreement list across the compared samples
+    valid_samples = [r for r in data["samples"] if r.get("selected") and r.get("valid") and r.get("status") == "completed" and r.get("judge_scores")]
+    judge_summary = []
+    for j in panel_judges:
+        jid = j["id"]
+        qs = [Decimal(str(r["judge_scores"][jid]["quality"])) for r in valid_samples if jid in r["judge_scores"] and r["judge_scores"][jid]["quality"] is not None]
+        judge_summary.append({
+            **j,
+            "judged_samples": len(qs),
+            "overall_mean": float(sum(qs, Decimal(0)) / Decimal(len(qs))) if qs else None,
+        })
+    pairwise = []
+    for i in range(len(panel_judges)):
+        for k in range(i + 1, len(panel_judges)):
+            ja, jb = panel_judges[i]["id"], panel_judges[k]["id"]
+            diffs = [
+                Decimal(str(r["judge_scores"][jb]["quality"])) - Decimal(str(r["judge_scores"][ja]["quality"]))
+                for r in valid_samples
+                if ja in r["judge_scores"] and jb in r["judge_scores"]
+                and r["judge_scores"][ja]["quality"] is not None and r["judge_scores"][jb]["quality"] is not None
+            ]
+            if diffs:
+                pairwise.append({
+                    "judge_a": ja,
+                    "judge_b": jb,
+                    "overlap_n": len(diffs),
+                    "mean_b_minus_a": float(sum(diffs, Decimal(0)) / Decimal(len(diffs))),
+                    "max_abs_diff": float(max(abs(x) for x in diffs)),
+                    "exact_match_count": sum(x == 0 for x in diffs),
+                })
+
+    data["judge_panel"] = {
+        "schema_version": 1,
+        "panel_seal_sha256": panel.get("panel_seal_sha256"),
+        "disagreement_spread_threshold": float(panel.get("disagreement_spread_threshold", DISAGREEMENT_SPREAD_THRESHOLD)),
+        "judges": judge_summary,
+        "pairwise_offsets": pairwise,
+        "matched_overlay_samples": len(matched_attempts),
+        "total_valid_samples": len(valid_samples),
+        "high_disagreement_samples": [r["attempt_identity"] for r in valid_samples if r.get("judge_consensus", {}).get("high_disagreement")],
+    }
+    return data
+
+
+def build_data(run_dirs, models=None, assessment=None, *, final_tps=None, condition_filter=None, panel_scores=None, source_judge_id=None):
     """Reconstruct sealed summaries without source validation/report side effects."""
     roots = _paths(run_dirs)
     selected_models = set(models) if models is not None else None
@@ -345,6 +571,10 @@ def build_data(run_dirs, models=None, assessment=None, *, final_tps=None, condit
             tree_estimated_api_usd="收齐响应与价格后按实际模型及速度档汇总的全树估算费用。",
             tree_observed_api_usd="已知响应的可计价部分，包含失败尝试；不是完整总费用。",
             visible_decode_tps="工程代理模式仅在根输出可归属时提供；不可用全树输出除根答案流时长。")
+    if panel_scores is not None:
+        _attach_panel_scores(result, panel_scores, source_judge_id=source_judge_id)
+    else:
+        require(source_judge_id is None, "--source-judge-id requires --panel-scores")
     check_sensitive(json.dumps(result, ensure_ascii=False, allow_nan=False))
     return result
 
@@ -394,13 +624,14 @@ def export_tables(data):
             "fast-observations.csv": _csv(data["paired_speed_observations"], PAIR_FIELDS)}
 
 
-def compare(run_dirs, output, models=None, assessment=None, *, estimate_answer_tps=False, condition_filter=None):
+def compare(run_dirs, output, models=None, assessment=None, *, estimate_answer_tps=False, condition_filter=None, panel_scores=None, source_judge_id=None):
     roots, output = _paths(run_dirs), Path(output).expanduser().resolve()
     require(not output.exists() and all(not output.is_relative_to(p) and not p.is_relative_to(output) for p in roots),
             "Use a new comparison output directory outside all source runs")
     final_tps = load_proxy_estimator() if estimate_answer_tps else None
     before = {str(p): fingerprint(p) for p in roots}
-    data = build_data(roots, models, assessment, final_tps=final_tps, condition_filter=condition_filter)
+    data = build_data(roots, models, assessment, final_tps=final_tps, condition_filter=condition_filter,
+                      panel_scores=panel_scores, source_judge_id=source_judge_id)
     template_path = Path(__file__).resolve().parent.parent / "assets/comparison.html"
     template = template_path.read_text(encoding="utf-8")
     require(template.count("__COMPARISON_DATA__") == 1, "Comparison template must contain one data marker")
@@ -457,13 +688,19 @@ def compare(run_dirs, output, models=None, assessment=None, *, estimate_answer_t
                 require(sha(target) == before[str(source_by_id[row["source_id"]])][companion.relative_to(source_by_id[row["source_id"]]).as_posix()],
                         "Copied task-tree ledger differs from source")
     payload = json.dumps(data, ensure_ascii=False, allow_nan=False).replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
-    (output / "report.html").write_text(template.replace("__COMPARISON_DATA__", payload), encoding="utf-8")
+    detail_html = template.replace("__COMPARISON_DATA__", payload)
     cli_versions = {}
     for source in data["source_batches"]:
         runtime = output / "sources" / source["id"] / "runtime.json"
         if runtime.is_file():
             cli_versions[source["id"]] = read(runtime).get("fingerprint", {}).get("version")
     compact = compact_artifacts(data, sha(output / "comparison-data.json"), cli_versions)
+    use_matrix_default = "matrix.html" in compact
+    if use_matrix_default:
+        (output / "detail.html").write_text(detail_html, encoding="utf-8")
+        (output / "report.html").write_text(compact["matrix.html"], encoding="utf-8", newline="")
+    else:
+        (output / "report.html").write_text(detail_html, encoding="utf-8")
     for name, content in compact.items():
         (output / name).write_text(content, encoding="utf-8", newline="")
     after = {str(p): fingerprint(p) for p in roots}
@@ -473,12 +710,18 @@ def compare(run_dirs, output, models=None, assessment=None, *, estimate_answer_t
     require(read(output / "comparison-data.json") == data, "Comparison JSON differs after export")
     for name, content in export_tables(data).items():
         require((output / name).read_bytes() == content.encode("utf-8"), "Comparison CSV differs after export")
-    require(payload in (output / "report.html").read_text(encoding="utf-8"), "Comparison HTML data differs after export")
+    detail_target = output / ("detail.html" if use_matrix_default else "report.html")
+    require(payload in detail_target.read_text(encoding="utf-8"), "Comparison HTML data differs after export")
+    if use_matrix_default:
+        require((output / "report.html").read_bytes() == (output / "matrix.html").read_bytes(), "Default matrix report differs from matrix.html")
     for name, content in compact.items():
         require((output / name).read_bytes() == content.encode("utf-8"), "Compact view differs after export")
+    judge_count = len(data.get("judge_panel", {}).get("judges", [])) or 1
     validation = {"ok": True, "source_files_unchanged": True, "json_csv_consistent": True,
                   "html_embedded_data_consistent": True, "portable_answer_hashes_verified": len(data["samples"]),
                   "compact_view_consistent": True,
+                  "default_report_view": "matrix" if use_matrix_default else "detail",
+                  "judge_count": judge_count,
                   "counts": data["counts"], "no_new_model_sampling": True,
                   "layout_check": "Not run by Python exporter; use check_comparison.cjs and record any visual review separately.",
                   "archive_bytes_verified": True}

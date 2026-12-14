@@ -153,6 +153,8 @@ class V4OfflineMigrationTests(unittest.TestCase):
         self.assertIn("准确（70） / 覆盖（20） / 洞察（10）", compact)
         self.assertNotIn("表达（", compact)
         matrix = (output / "matrix.html").read_text(encoding="utf-8")
+        self.assertEqual((output / "report.html").read_text(encoding="utf-8"), matrix)
+        self.assertTrue((output / "detail.html").is_file())
         self.assertIn("V4 四题紧凑评分报告", matrix)
         self.assertIn("基础分：准确性70 + 覆盖20 + 洞察10", matrix)
         self.assertIn("presentation_notes", matrix)

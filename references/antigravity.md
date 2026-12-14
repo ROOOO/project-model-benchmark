@@ -43,7 +43,7 @@ Full Access 下仍明确要求模型只分析冻结材料、不读取历史答�
 
 ## 评分与交付
 
-正式采样完成后，各题复用 `blind / seal / report / validate`，再用 `compare` 生成四题综合表。额度不足可先用各题 `report --partial` 交付实际覆盖与缺口，不宣称完成五轮。
+正式采样完成后，各题复用 `blind / seal / report / validate`，再用 `compare` 生成四题综合表（V3/V4 默认 `report.html` 即为矩阵主视图，交互图表页在 `detail.html`）。需要让 Antigravity CLI 担任多评委匿名盲评中的评委时，使用 `panel-prepare` 指定 `@antigravity` 评委并通过 `panel-run-cli` 并发执行每题独立盲评会话；每场会话自动附带工具参数边界审计（`access-audit.json`）与临时项目回收，全部封存后再由 `panel-validate` 汇入 `panel-scores.json`。额度不足可先用各题 `report --partial` 交付实际覆盖与缺口，不宣称完成五轮。
 
 与历史 Codex 按题并列，执行模式按批次标为 `project-readonly-cli` 或 `project-full-access-cli`；工具、指令渠道和沙箱不同，不合并统计或称为相同工程代理环境。保留 CLI 原生累计 usage 和实际耗时；子代理覆盖、全树终态、最终正文 token/TPS 以及费用未核实时均为未知，不套用 OpenAI 费率，也不把未知子代理费用填成零。评分者已知请求模型，匿名编号不等于独立盲评。
 

@@ -101,8 +101,11 @@ class NeutralReviewTests(unittest.TestCase):
         self.assertEqual(row['review_quality_delta'],float(Decimal(str(row['quality']))-Decimal(str(row['pre_review_quality']))))
         for name in ('samples.csv','conditions.csv','compact.csv','question-overview.csv'):
             self.assertIn('pre_review_quality',(output/name).read_text(encoding='utf-8-sig').splitlines()[0])
-        self.assertIn('复核前 V3',(output/'matrix.html').read_text(encoding='utf-8'))
-        self.assertIn('review_audit',(output/'matrix.html').read_text(encoding='utf-8'))
+        grading_details=core.read(output/'grading-details.json')
+        self.assertTrue(any('review_audit' in v.get('scores',{}) for v in grading_details.values()))
+        matrix_html=(output/'matrix.html').read_text(encoding='utf-8')
+        self.assertNotIn('显示历史对照',matrix_html)
+        self.assertNotIn('历史评分审计',matrix_html)
         self.assertEqual(snapshot(source),original_hashes);self.assertEqual(snapshot(old),old_hashes)
         args=parser().parse_args(['regrade','--run-dir',str(source),'--rubric',str(rubric),'--output','other',
                                   '--review-from',str(old),'--review-revision','neutral-r1'])

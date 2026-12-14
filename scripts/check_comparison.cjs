@@ -6,7 +6,9 @@ const path = require('node:path');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const root = path.resolve(process.argv[2] || '.');
-const html = fs.readFileSync(path.join(root, 'report.html'), 'utf8');
+const detailPath = path.join(root, 'detail.html');
+const hasMatrixDefault = fs.existsSync(detailPath);
+const html = fs.readFileSync(hasMatrixDefault ? detailPath : path.join(root, 'report.html'), 'utf8');
 const data = JSON.parse(fs.readFileSync(path.join(root, 'comparison-data.json'), 'utf8'));
 let checks = 0;
 const ok = (value, message) => { assert(value, message); checks++; };
@@ -203,8 +205,89 @@ for (const row of compact.rows) {
 for (const [selector, item] of nodes) {
   ok(!/javascript\s*:|<script[^>]*>/.test(item.innerHTML), 'unsafe generated markup in ' + selector);
 }
+let matrixCombinations = 0;
+let matrixJudges = 0;
+if (hasMatrixDefault) {
+  const reportHtml = fs.readFileSync(path.join(root, 'report.html'), 'utf8');
+  const matrixHtml = fs.readFileSync(path.join(root, 'matrix.html'), 'utf8');
+  eq(reportHtml, matrixHtml, 'default V3 report.html must match matrix.html');
+  const mMatch = reportHtml.match(/<script[^>]*id="matrix-data"[^>]*>([\s\S]*?)<\/script>/);
+  ok(mMatch, 'matrix embedded data missing');
+  const mData = JSON.parse(mMatch[1]);
+  const mScripts = [...reportHtml.matchAll(/<script([^>]*)>([\s\S]*?)<\/script>/g)]
+    .filter(m => !m[1].includes('application/json'));
+  eq(mScripts.length, 1, 'matrix must have exactly one inline script');
+  ok(!/<script[^>]+src\s*=/i.test(reportHtml), 'matrix external executable resource');
+  ok(!/<(?:img|iframe|link)[^>]+(?:src|href)\s*=\s*["']https?:/i.test(reportHtml), 'matrix external rendering resource');
+  ok(!/\bon(?:click|error|load)\s*=/i.test(reportHtml), 'matrix inline event handler');
+  ok(reportHtml.includes('href="detail.html"'), 'matrix missing detail.html link');
+  ok(reportHtml.includes('data-summary="mean"'), 'matrix static first paint missing summary row');
+  ok(reportHtml.includes('最终分 · 时长（min）'), 'matrix missing unambiguous min duration pill');
+  ok(reportHtml.includes('id="themeToggleBtn"'), 'matrix missing light/dark theme toggle button');
+  ok(!reportHtml.includes('subViewSwitch'), 'matrix must not include redundant sub-view switcher');
+  ok(!reportHtml.includes('显示历史对照'), 'matrix must not include historical comparison toggle');
+  ok(!reportHtml.includes('历史评分审计'), 'matrix must not include historical audit foldout');
+  ok(reportHtml.includes('class="dimension-scores"'), 'matrix static first paint missing dimension scores');
+  if (mData.multi_judge) {
+    ok(reportHtml.includes('class="judge-strip"'), 'multi-judge static first paint missing judge strip');
+  }
+  const mIds = new Set([...reportHtml.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]));
+  const mNodes = new Map();
+  function mNode(selector) {
+    const id = selector.replace(/^#/, '').split(' ')[0];
+    assert(mIds.has(id), 'unexpected matrix DOM selector: ' + selector);
+    if (!mNodes.has(selector)) mNodes.set(selector, {
+      value: '', textContent: '', innerHTML: '', hidden: false, className: '',
+      attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, addEventListener() {}
+    });
+    return mNodes.get(selector);
+  }
+  mNode('#matrix-data').textContent = mMatch[1];
+  const rootEl = { attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } };
+  const mDocument = {
+    documentElement: rootEl,
+    getElementById(id) { return mNode('#' + id); },
+    querySelector(selector) { return mNode(selector); },
+    addEventListener() {}
+  };
+  const mCtx = vm.createContext({ document: mDocument });
+  vm.runInContext(mScripts[0][2], mCtx, { timeout: 10000 });
+  eq(rootEl.attrs['data-theme'], 'dark', 'default matrix theme must be dark');
+  vm.runInContext('toggleTheme()', mCtx, { timeout: 10000 });
+  eq(rootEl.attrs['data-theme'], 'light', 'theme toggle should switch to light');
+  vm.runInContext('toggleTheme()', mCtx, { timeout: 10000 });
+  eq(rootEl.attrs['data-theme'], 'dark', 'theme toggle should switch back to dark');
+  for (const unsafe of ['javascript:alert(1)', 'data:text/html,hello']) {
+    eq(vm.runInContext('safeURL(' + JSON.stringify(unsafe) + ')', mCtx), '#', 'matrix unsafe link scheme');
+  }
+  const judgeModes = mData.multi_judge ? ['consensus', ...mData.judges.map(j => j.id)] : [mData.default_judge];
+  matrixJudges = mData.multi_judge ? mData.judges.length : 1;
+  for (const jMode of judgeModes) {
+    for (const disOnly of (mData.multi_judge && jMode === 'consensus' ? [false, true] : [false])) {
+      vm.runInContext(`setJudge(${JSON.stringify(jMode)}); setDisagreementOnly(${JSON.stringify(disOnly)});`, mCtx, { timeout: 10000 });
+      matrixCombinations++;
+      for (const sel of ['#matrixHeadRow', '#matrixBody', '#consistencyBanner', '#auditSection']) {
+        const markup = mNode(sel).innerHTML;
+        ok(!/(?:NaN|Infinity|undefined)(?:[<" ]|$)/.test(markup), `matrix ${sel} non-finite output (${jMode}/${disOnly})`);
+        ok(!/javascript\s*:|<script[^>]*>/.test(markup), `matrix unsafe markup in ${sel}`);
+      }
+      const bodyMarkup = mNode('#matrixBody').innerHTML;
+      eq((bodyMarkup.match(/data-question=/g) || []).length, mData.topics.length, 'matrix topic row count');
+      ok(bodyMarkup.includes('data-summary="mean"'), 'matrix summary row missing');
+      ok(bodyMarkup.includes('class="dimension-scores"'), `matrix missing simultaneous dimensions (${jMode})`);
+      if (mData.multi_judge) {
+        ok(bodyMarkup.includes('class="judge-strip"'), `matrix missing simultaneous judge strip (${jMode})`);
+        if (jMode !== 'consensus') {
+          ok(bodyMarkup.includes('class="j-chip active"'), `single-judge tab missing active judge chip highlight (${jMode})`);
+        }
+      }
+    }
+  }
+}
 console.log(JSON.stringify({ status: 'passed', counted_assertions: checks,
   filter_combinations: combinations, display_topics: cases.length, compact_conditions: compact.condition_count,
+  default_report_view: hasMatrixDefault ? 'matrix' : 'detail',
+  matrix_judges: matrixJudges, matrix_combinations: matrixCombinations,
   offline_stub_dom: true, real_browser: false,
   source_data_deep_equal: true,
   limits: ['Runs page JavaScript with a minimal DOM and checks generated markup; does not verify browser CSS layout, rendering or assistive technology.'] }));
