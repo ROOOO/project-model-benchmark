@@ -388,9 +388,21 @@ class Server:
             seen.add(cursor)
         available = {m.get("model", m.get("id")): m for m in models}
         missing = []
+        if protocol.get("schedule"):
+            expected_pairs = list(dict.fromkeys((s["model"], s["effort"]) for s in protocol["schedule"]))
+        elif protocol.get("model_efforts"):
+            expected_pairs = []
+            for model in protocol["models"]:
+                raw = protocol["model_efforts"][model]
+                for e in ([raw] if isinstance(raw, str) else raw):
+                    expected_pairs.append((model, e))
+        else:
+            expected_pairs = [(model, e) for model in protocol["models"] for e in protocol["efforts"]]
+        for model, e in expected_pairs:
+            supported = [item["reasoningEffort"] for item in available.get(model, {}).get("supportedReasoningEfforts", [])]
+            if e not in supported:
+                missing.append(f"{model}/{e}")
         for model in protocol["models"]:
-            supported = [e["reasoningEffort"] for e in available.get(model, {}).get("supportedReasoningEfforts", [])]
-            missing.extend(f"{model}/{e}" for e in protocol["efforts"] if e not in supported)
             if "service_tiers" in protocol:
                 tiers = {t.get("id") for t in available.get(model, {}).get("serviceTiers", [])}
                 missing.extend(f"{model}/service_tier={tier}" for tier in protocol["service_tiers"] if tier != "default" and tier not in tiers)

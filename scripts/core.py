@@ -17,6 +17,8 @@ import tempfile
 
 MODELS = ["gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol"]
 EFFORTS = ["xhigh", "max", "ultra"]
+HIGHEST_EFFORT_PRIORITY = ("max", "xhigh", "high")
+KNOWN_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 SCORING_WEIGHTS = {1: {"accuracy": 70, "readability": 30},
                    2: {"accuracy": 50, "coverage": 20, "insight": 10, "readability": 20},
                    3: {"accuracy": 70, "coverage": 20, "insight": 10}}
@@ -326,11 +328,131 @@ def price_for(snapshot, model, tier="default"):
     return snapshot.get("models", {}).get(model) if tier == "default" else None
 
 
-def build_schedule(models, efforts, repetitions, seed, service_tiers=None):
-    require(models and efforts and len(set(models)) == len(models) and len(set(efforts)) == len(efforts), "Empty/duplicate model or effort")
+def parse_model_specs(specs):
+    """Parse ['model', 'model:effort'] specs into ordered unique models and explicit effort map."""
+    require(bool(specs), "Specify --models explicitly; default model list is disabled")
+    models, explicit = [], {}
+    for raw in specs:
+        require(isinstance(raw, str) and raw.strip(), "Empty model specification")
+        text = raw.strip()
+        if ":" in text:
+            model, effort = text.split(":", 1)
+            model, effort = model.strip(), effort.strip()
+            require(bool(model) and bool(effort), f"Invalid model:effort specification: {raw}")
+            require(model not in models, f"Duplicate model: {model}")
+            models.append(model)
+            explicit[model] = effort
+        else:
+            require(text not in models, f"Duplicate model: {text}")
+            models.append(text)
+    return models, explicit
+
+
+def resolve_highest_effort(supported_efforts, priority=HIGHEST_EFFORT_PRIORITY):
+    """Select the highest supported tier in priority order (max > xhigh > high); exclude ultra by default."""
+    supported = {e for e in (supported_efforts or []) if isinstance(e, str)}
+    for level in priority:
+        if level in supported:
+            return level
+    raise BenchmarkError(
+        "Model supports none of the default highest tiers (" + "/".join(priority)
+        + "); pass --efforts or model:effort explicitly if another tier is intended"
+    )
+
+
+def resolve_agy_model_effort(model_spec, catalog_models, *, explicit_effort=None, priority=HIGHEST_EFFORT_PRIORITY):
+    """Resolve an Antigravity model slug or family prefix to (slug, effort) using max > xhigh > high."""
+    require(isinstance(catalog_models, dict) and bool(catalog_models), "Antigravity model catalog unavailable")
+    spec = (model_spec or "").strip()
+    require(bool(spec), "Empty Antigravity model specification")
+    if explicit_effort:
+        if spec in catalog_models:
+            require(spec.endswith("-" + explicit_effort), "Pin both model slug and matching effort")
+            return spec, explicit_effort
+        candidate = f"{spec}-{explicit_effort}"
+        require(candidate in catalog_models, f"Requested model/effort unavailable in Antigravity catalog: {spec}/{explicit_effort}")
+        return candidate, explicit_effort
+    if spec in catalog_models:
+        for level in KNOWN_EFFORTS:
+            if spec.endswith("-" + level):
+                return spec, level
+        raise BenchmarkError(f"Cannot infer effort suffix from Antigravity model slug: {spec}; specify --effort")
+    for level in priority:
+        candidate = f"{spec}-{level}"
+        if candidate in catalog_models:
+            return candidate, level
+    raise BenchmarkError(
+        f"Antigravity model {spec!r} has no tier in {'/'.join(priority)}; pass an exact slug and --effort explicitly"
+    )
+
+
+def discover_model_efforts(models, *, explicit_efforts=None, models_cache_path=None, agy_catalog=None, priority=HIGHEST_EFFORT_PRIORITY):
+    """Resolve per-model highest effort (max > xhigh > high) using zero-inference local catalogs."""
+    require(bool(models), "Specify --models explicitly; default model list is disabled")
+    explicit = dict(explicit_efforts or {})
+    cache_path = Path(models_cache_path) if models_cache_path is not None else (home() / "models_cache.json")
+    cache_levels = {}
+    if cache_path.is_file():
+        try:
+            cache_data = read(cache_path)
+            for item in cache_data.get("models", []):
+                slug = item.get("slug") or item.get("id")
+                if isinstance(slug, str):
+                    levels = [x.get("effort") for x in item.get("supported_reasoning_levels", []) if isinstance(x, dict)]
+                    cache_levels[slug] = [e for e in levels if isinstance(e, str)]
+        except (OSError, ValueError):
+            cache_levels = {}
+    resolved_models, resolved_map = [], {}
+    for model in models:
+        if model in explicit:
+            resolved_models.append(model)
+            resolved_map[model] = explicit[model]
+            continue
+        if model in cache_levels:
+            resolved_models.append(model)
+            resolved_map[model] = resolve_highest_effort(cache_levels[model], priority=priority)
+            continue
+        if agy_catalog is not None:
+            slug, effort = resolve_agy_model_effort(model, agy_catalog, priority=priority)
+            resolved_models.append(slug)
+            resolved_map[slug] = effort
+            continue
+        raise BenchmarkError(
+            f"Cannot determine highest effort for {model!r} without live catalog; "
+            f"pass --efforts, --model-efforts, or {model}:<effort> explicitly"
+        )
+    require(len(set(resolved_models)) == len(resolved_models), "Duplicate resolved model")
+    return resolved_models, resolved_map
+
+
+def _normalize_model_efforts(models, model_efforts):
+    require(isinstance(model_efforts, dict) and set(model_efforts) == set(models),
+            "model_efforts must specify efforts for every model exactly once")
+    normalized = {}
+    for model in models:
+        raw = model_efforts[model]
+        values = [raw] if isinstance(raw, str) else list(raw) if isinstance(raw, (list, tuple)) else []
+        require(bool(values) and all(isinstance(v, str) and v.strip() for v in values) and len(set(values)) == len(values),
+                f"Invalid efforts for model {model}")
+        normalized[model] = values[0] if len(values) == 1 else values
+    return normalized
+
+
+def build_schedule(models, efforts, repetitions, seed, service_tiers=None, *, model_efforts=None):
+    require(models and len(set(models)) == len(models), "Empty/duplicate model")
     require(repetitions >= 1, "Repetitions must be positive")
     tiers = normalize_tiers(service_tiers) if service_tiers is not None else None
-    conditions = [(m, e, t) for m in models for e in efforts for t in tiers] if tiers is not None else [(m, e) for m in models for e in efforts]
+    if model_efforts is not None:
+        normalized = _normalize_model_efforts(models, model_efforts)
+        pairs = []
+        for m in models:
+            val = normalized[m]
+            for e in ([val] if isinstance(val, str) else val):
+                pairs.append((m, e))
+        conditions = [(m, e, t) for m, e in pairs for t in tiers] if tiers is not None else pairs
+    else:
+        require(efforts and len(set(efforts)) == len(efforts), "Empty/duplicate model or effort")
+        conditions = [(m, e, t) for m in models for e in efforts for t in tiers] if tiers is not None else [(m, e) for m in models for e in efforts]
     rng = random.Random(seed)
     order = list(conditions)
     rng.shuffle(order)
@@ -369,7 +491,7 @@ def load_prices(path=None):
     return data
 
 
-def prepare(case_dir, output=None, models=None, efforts=None, repetitions=5, prices=None, parent=None, service_tiers=None, execution_profile=None):
+def prepare(case_dir, output=None, models=None, efforts=None, repetitions=5, prices=None, parent=None, service_tiers=None, execution_profile=None, *, model_efforts=None):
     source = Path(case_dir).resolve()
     require(not (parent and execution_profile), "Changing execution profiles requires a new prepare batch, not retest")
     case = read(source / "case.json")
@@ -399,10 +521,30 @@ def prepare(case_dir, output=None, models=None, efforts=None, repetitions=5, pri
         prompt += f"\n### {item['id']} · {item['logical_path']} · {item['ranges']}\n{fence}\n{content.rstrip()}\n{fence}\n"
     for text in [prompt, json.dumps(case, ensure_ascii=False), json.dumps(gold, ensure_ascii=False)]:
         check_sensitive(text)
-    models, efforts = list(models or MODELS), list(efforts or EFFORTS)
+    require(bool(models), "Specify --models explicitly; default model list is disabled")
+    models = list(models)
+    resolved_model_efforts = None
+    if model_efforts is not None:
+        resolved_model_efforts = _normalize_model_efforts(models, model_efforts)
+        ordered_efforts = []
+        for m in models:
+            v = resolved_model_efforts[m]
+            for e in ([v] if isinstance(v, str) else v):
+                if e not in ordered_efforts:
+                    ordered_efforts.append(e)
+        require(efforts is None or list(efforts) == ordered_efforts, "Conflicting efforts and model_efforts")
+        efforts = ordered_efforts
+    elif efforts is None:
+        models, resolved_map = discover_model_efforts(models)
+        unique_efforts = list(dict.fromkeys(resolved_map[m] for m in models))
+        efforts = unique_efforts
+        if len(unique_efforts) > 1:
+            resolved_model_efforts = resolved_map
+    else:
+        efforts = list(efforts)
     seed = secrets.randbits(48)
     tiers = normalize_tiers(service_tiers) if service_tiers is not None else None
-    schedule = build_schedule(models, efforts, repetitions, seed, tiers)
+    schedule = build_schedule(models, efforts, repetitions, seed, tiers, model_efforts=resolved_model_efforts)
     pricing = load_prices(prices)
     if output:
         root = Path(output).expanduser().resolve()
@@ -441,6 +583,8 @@ def prepare(case_dir, output=None, models=None, efforts=None, repetitions=5, pri
                 "seed": seed, "schedule": schedule, "input_hashes": hashes, "prices_sha256": sha(root / "prices.json"),
                 "instructions_sha256": sha(bundle / "instructions.json"), "parent": str(Path(parent).resolve()) if parent else None,
                 "scope": "Fixed-evidence analysis only; no retrieval, tools or delegation. AI rubric scoring; not human preference research."}
+    if resolved_model_efforts is not None:
+        protocol["model_efforts"] = resolved_model_efforts
     if tiers is not None:
         protocol.update(schema_version=2, service_tiers=tiers)
         protocol.pop("service_tier")
@@ -468,7 +612,8 @@ def check_inputs(root):
     if p.get("execution_profile"):
         from execution import check_profile
         check_profile(p["execution_profile"], runtime=False, runroot=root)
-    expected = read(root / "input/historical-schedule.json") if p.get("historical_import") else build_schedule(p["models"], p["efforts"], p["repetitions"], p["seed"], p.get("service_tiers"))
+    expected = read(root / "input/historical-schedule.json") if p.get("historical_import") else build_schedule(
+        p["models"], p["efforts"], p["repetitions"], p["seed"], p.get("service_tiers"), model_efforts=p.get("model_efforts"))
     require(p["schedule"] == expected, "Schedule changed")
     if p.get("offline_regrade"):
         manifest = read(root / "evaluation/manifest.json")

@@ -385,13 +385,13 @@ class AgenticRuntimeTests(unittest.TestCase):
             agentic_runtime.capability_smoke(self.root)
 
     def test_cli_native_default_requires_source_spec_and_rejects_closed_ultra(self):
-        args = ["prepare", "--case-dir", str(self.case), "--run-dir", str(self.base / "new-run")]
+        args = ["prepare", "--case-dir", str(self.case), "--run-dir", str(self.base / "new-run"), "--models", "gpt-6.1-sol"]
         with self.assertRaisesRegex(BenchmarkError, "execution-spec"):
             benchmark.main(args)
         with self.assertRaisesRegex(BenchmarkError, "Ultra"):
-            benchmark.main(args + ["--execution-mode", "fixed-evidence"])
+            benchmark.main(args + ["--execution-mode", "fixed-evidence", "--efforts", "ultra"])
         with contextlib.redirect_stdout(io.StringIO()):
-            benchmark.main(args + ["--execution-mode", "fixed-evidence", "--efforts", "xhigh", "--models", "gpt-6.1-sol", "--repetitions", "1"])
+            benchmark.main(args + ["--execution-mode", "fixed-evidence", "--efforts", "xhigh", "--repetitions", "1"])
         self.assertNotIn("execution_profile", check_inputs(self.base / "new-run"))
 
 

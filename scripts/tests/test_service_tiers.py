@@ -69,9 +69,9 @@ class ServiceTierTests(unittest.TestCase):
         self.assertEqual(len(protocol["schedule"]), 60)
 
     def test_cli_and_defaults_preserved(self):
-        args = parser().parse_args(["prepare", "--case-dir", "x", "--service-tiers", "default", "fast"])
+        args = parser().parse_args(["prepare", "--case-dir", "x", "--models", "gpt-6.1-sol", "--service-tiers", "default", "fast"])
         self.assertEqual(args.service_tiers, ["default", "fast"])
-        self.assertIsNone(parser().parse_args(["prepare", "--case-dir", "x"]).service_tiers)
+        self.assertIsNone(parser().parse_args(["prepare", "--case-dir", "x", "--models", "gpt-6.1-sol"]).service_tiers)
         self.assertEqual(len(core.build_schedule(core.MODELS, core.EFFORTS, 5, 17)), 45)
         self.assertTrue(all("service_tier" not in s for s in core.build_schedule(core.MODELS, core.EFFORTS, 1, 17)))
         for tiers in [[], ["fast", "priority"], ["ultrafast"]]:

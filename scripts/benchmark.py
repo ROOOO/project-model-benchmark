@@ -7,7 +7,9 @@ import os
 from pathlib import Path
 import sys
 
-from core import BenchmarkError, EFFORTS, MODELS, check_inputs, home, prepare, read, require, require_sampling_allowed, select_project, write
+from core import (BenchmarkError, EFFORTS, HIGHEST_EFFORT_PRIORITY, MODELS, check_inputs,
+                  discover_model_efforts, home, parse_model_specs, prepare, read, require,
+                  require_sampling_allowed, select_project, write)
 from evaluation import regrade
 from inventory import history as topic_history, inventory
 from comparison import compare
@@ -22,7 +24,8 @@ def retest(parent, output=None, models=None, efforts=None, repetitions=5, prices
     require((parent / "summary.json").exists() and (parent / "grading/seal.json").exists(), "Finish scoring/reporting the parent batch before retesting")
     validate(parent)
     tiers = service_tiers if service_tiers is not None else p.get("service_tiers")
-    root = prepare(parent / "input", output, models or p["models"], efforts or p["efforts"], repetitions, prices, parent, tiers)
+    root = prepare(parent / "input", output, models or p["models"], efforts or p["efforts"], repetitions, prices, parent, tiers,
+                   model_efforts=None if (models or efforts) else p.get("model_efforts"))
     q = check_inputs(root)
     require(q["case_id"] == p["case_id"] and q["input_hashes"] == p["input_hashes"], "Retest inputs differ from parent")
     summary = read(parent / "summary.json")
@@ -113,7 +116,7 @@ def parser():
     study_prepare.add_argument("--source-runs", nargs="+", required=True, help="Sealed historical batches, in topic order")
     study_prepare.add_argument("--study-dir", required=True)
     study_prepare.add_argument("--model", required=True)
-    study_prepare.add_argument("--effort", required=True)
+    study_prepare.add_argument("--effort", help="Optional reasoning effort; omitted resolves highest supported tier (max > xhigh > high)")
     study_prepare.add_argument("--cycles", type=int, default=5)
     study_prepare.add_argument("--agy")
     study_prepare.add_argument("--runtime-read-roots", nargs="+")
@@ -133,14 +136,18 @@ def parser():
         q = sub.add_parser(command, help="Prepare a new batch; never starts inference")
         q.add_argument("--case-dir" if command == "prepare" else "--parent", required=True)
         q.add_argument("--run-dir")
-        q.add_argument("--models", nargs="+", default=MODELS if command == "prepare" else None)
-        q.add_argument("--efforts", nargs="+", default=EFFORTS if command == "prepare" else None)
+        q.add_argument("--models", nargs="+", required=(command == "prepare"),
+                       help="Explicit target models (supports model:effort); required for prepare, inherited for retest")
+        q.add_argument("--efforts", nargs="+", default=None,
+                       help="Optional explicit efforts; omitted resolves each model's highest supported tier (max > xhigh > high)")
         q.add_argument("--repetitions", type=int, default=5)
         q.add_argument("--prices")
         q.add_argument("--service-tiers", nargs="+", choices=["default", "fast", "priority"], help="Speed modes; Fast is frozen as priority. Prepare defaults to Standard; retest inherits the parent.")
         if command == "prepare":
             q.add_argument("--execution-mode", choices=["project-readonly", "fixed-evidence"], default="project-readonly")
             q.add_argument("--execution-spec", help="JSON source_roots specification for a frozen read-only project workspace")
+            q.add_argument("--model-efforts", help="Optional JSON mapping {model: effort_or_list} for heterogeneous per-model tiers")
+            q.add_argument("--agy", help="Optional agy CLI binary for Antigravity model highest-effort resolution")
     for command in ["preflight", "smoke", "run", "resume", "blind", "seal", "report", "validate"]:
         q = sub.add_parser(command)
         q.add_argument("--run-dir", required=True)
@@ -261,9 +268,38 @@ def main(argv=None):
         if args.command == "prepare":
             require(args.execution_mode != "project-readonly" or args.execution_spec, "Project-readonly preparation requires --execution-spec with source_roots")
             require(args.execution_mode != "fixed-evidence" or not args.execution_spec, "Fixed-evidence does not accept an execution specification")
-            require(args.execution_mode != "fixed-evidence" or "ultra" not in args.efforts, "New Ultra measurements require native tools/delegation; use project-readonly")
-            root = prepare(args.case_dir, args.run_dir, args.models, args.efforts, args.repetitions, args.prices, service_tiers=args.service_tiers,
-                           execution_profile=read(args.execution_spec) if args.execution_spec else None)
+            models, inline_efforts = parse_model_specs(args.models)
+            model_efforts = read(args.model_efforts) if args.model_efforts else None
+            efforts = args.efforts
+            if inline_efforts:
+                require(efforts is None and model_efforts is None, "Do not mix inline model:effort with --efforts or --model-efforts")
+                if len(inline_efforts) < len(models):
+                    agy_cat = None
+                    if args.agy:
+                        import antigravity as agy
+                        agy_cat = agy.catalog(agy.discover_binary(args.agy))["models"]
+                    models, model_efforts = discover_model_efforts(models, explicit_efforts=inline_efforts, agy_catalog=agy_cat)
+                else:
+                    model_efforts = inline_efforts
+            elif efforts is None and model_efforts is None:
+                agy_cat = None
+                if args.agy:
+                    import antigravity as agy
+                    agy_cat = agy.catalog(agy.discover_binary(args.agy))["models"]
+                models, resolved_map = discover_model_efforts(models, agy_catalog=agy_cat)
+                unique_efforts = list(dict.fromkeys(resolved_map[m] for m in models))
+                if len(unique_efforts) == 1:
+                    efforts = unique_efforts
+                else:
+                    model_efforts = resolved_map
+            effective_efforts = set(efforts or [])
+            if model_efforts:
+                for v in model_efforts.values():
+                    effective_efforts.update([v] if isinstance(v, str) else v)
+            require(args.execution_mode != "fixed-evidence" or "ultra" not in effective_efforts,
+                    "New Ultra measurements require native tools/delegation; use project-readonly")
+            root = prepare(args.case_dir, args.run_dir, models, efforts, args.repetitions, args.prices, service_tiers=args.service_tiers,
+                           execution_profile=read(args.execution_spec) if args.execution_spec else None, model_efforts=model_efforts)
         else:
             root = retest(args.parent, args.run_dir, args.models, args.efforts, args.repetitions, args.prices, args.service_tiers)
         p = check_inputs(root)

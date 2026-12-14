@@ -5,7 +5,7 @@ description: 从工程常见问题制作固定证据实验，对比 Codex 模型
 
 # 工程模型 Benchmark
 
-把真实工程问题变成可验证、可复测的固定证据实验。默认 `gpt-6.1-sol / gpt-6-astra / gpt-6-sol` × `xhigh / max / ultra` × 每组 5 次，共 45 次，Standard、关闭 Fast，串行执行。用户可覆盖这些参数。
+把真实工程问题变成可验证、可复测的固定证据实验。测试模型不再内置默认列表，每次新建测试由用户明确提供 `--models`；未传 `--efforts` 时，按 `max > xhigh > high` 为每个模型自动取其支持的最高思考档（默认不含 `ultra`，显式传 `--efforts` 或 `model:effort` 可覆盖）；默认每组 5 次，Standard、关闭 Fast，串行执行。用户可覆盖这些参数。
 
 需要速度对照时用 `--service-tiers default fast`，按模型 × 思考档 × 速度档分别统计；Fast 在当前 app-server 协议中封存为 `priority`。只覆盖本批次参数，不修改用户的 Codex 默认配置。
 

@@ -566,11 +566,12 @@ def project_thread_probe(server, protocol):
     """Inspect native thread permissions/instructions without submitting a turn."""
     from execution import instruction_fingerprint, thread_permissions
     profile = protocol["execution_profile"]
-    response = server.rpc("thread/start", {"model": protocol["models"][0], "modelProvider": server.provider,
+    first_slot = protocol["schedule"][0] if protocol.get("schedule") else {"model": protocol["models"][0], "effort": protocol["efforts"][0]}
+    response = server.rpc("thread/start", {"model": first_slot["model"], "modelProvider": server.provider,
         "allowProviderModelFallback": False, "serviceTier": "default", "cwd": profile["work_cwd"],
         "approvalPolicy": "never", "ephemeral": False, "experimentalRawEvents": True,
         "dynamicTools": [], "baseInstructions": None, "developerInstructions": read(server.root / "input/instructions.json")["developer"],
-        "config": {"model_reasoning_effort": protocol["efforts"][0], "model_reasoning_summary": "none"},
+        "config": {"model_reasoning_effort": first_slot["effort"], "model_reasoning_summary": "none"},
         **thread_permissions(profile)})
     tid = response["thread"]["id"]
     try:

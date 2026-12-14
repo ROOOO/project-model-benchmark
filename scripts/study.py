@@ -11,7 +11,7 @@ import sys
 
 import antigravity as agy
 from core import (build_schedule, check_inputs, check_sensitive, chosen_attempts, digest, home,
-                  inside, load_prices, now, read, require, sha, validate_gold, write)
+                  inside, load_prices, now, read, require, resolve_agy_model_effort, sha, validate_gold, write)
 from runtime import RunLock, still_running
 
 
@@ -38,13 +38,19 @@ def check_study(root, runtime=False):
     return study
 
 
-def prepare(source_runs, output, model, effort, cycles=5, binary=None, runtime_read_roots=None, *, access_mode="restricted"):
+def prepare(source_runs, output, model, effort=None, cycles=5, binary=None, runtime_read_roots=None, *, access_mode="restricted"):
     """Reuse verified sealed material; no inference and no old answers are copied."""
     root = Path(output).resolve()
     require(access_mode in ("restricted", "full-access"), "Unsupported access mode")
     mode = agy.FULL_MODE if access_mode == "full-access" else agy.MODE
     policy = agy.FULL_POLICY if access_mode == "full-access" else agy.POLICY
     require(not root.exists(), "Study directory already exists; use study-resume")
+    discovered_binary = agy.discover_binary(binary)
+    if effort is None:
+        info = agy.catalog(discovered_binary)
+        model, effort = resolve_agy_model_effort(model, info["models"])
+    else:
+        require(isinstance(effort, str) and effort.strip(), "Empty effort")
     sources = [Path(path).resolve() for path in source_runs]
     require(len(set(sources)) == len(sources) and sources, "Use unique source batches")
     require(all(not root.is_relative_to(p) and not p.is_relative_to(root) for p in sources), "Study overlaps old batches")
@@ -115,7 +121,7 @@ def prepare(source_runs, output, model, effort, cycles=5, binary=None, runtime_r
              "access_mode": access_mode,
              "model": model, "effort": effort, "cycles": cycles, "topics": topics,
              "schedule": cycle_schedule(topics, cycles), "protocol_sha256": seals,
-             "binary": str(agy.discover_binary(binary)), "work_root": str(work),
+             "binary": str(discovered_binary), "work_root": str(work),
              "canary_path": str(canary), "limitations": agy.LIMITATIONS}
     write(root / "study.json", study)
     write(root / "study-seal.json", {"study_sha256": sha(root / "study.json")})

@@ -189,7 +189,7 @@ class BenchmarkTests(unittest.TestCase):
         data["sources"][0]["file"] = "../outside.txt"
         write(self.case / "case.json", data)
         with self.assertRaisesRegex(ValueError, "inside"):
-            prepare(self.case, self.base / "escape")
+            prepare(self.case, self.base / "escape", ["gpt-6-sol"], ["max"])
         with self.assertRaisesRegex(ValueError, "authentication"):
             core.check_sensitive("Bearer " + "z"*32)
 

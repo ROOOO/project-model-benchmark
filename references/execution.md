@@ -84,7 +84,8 @@ case/
 ## 准备、预检、采样
 
 ```text
-benchmark.py prepare --case-dir <case> --execution-spec <spec.json> [--run-dir <new-directory>] [--prices <prices.json>]
+benchmark.py prepare --case-dir <case> --execution-spec <spec.json> --models <model-a> <model-b> [--run-dir <new-directory>] [--prices <prices.json>]
+benchmark.py prepare --case-dir <case> --execution-spec <spec.json> --models gpt-6.3-astra gemini-4-neon-xhigh:xhigh [--model-efforts <json>] [--agy <agy-exe>]
 benchmark.py prepare --case-dir <case> --execution-mode fixed-evidence --models gpt-6-sol --efforts xhigh max --repetitions 5
 benchmark.py prepare --case-dir <case> --execution-spec <spec.json> --models gpt-6.1-sol gpt-6-astra --efforts xhigh ultra --service-tiers default fast --repetitions 5 --prices <tier-prices.json>
 benchmark.py preflight --run-dir <run> [--codex <explicit-executable>]
@@ -94,7 +95,7 @@ benchmark.py resume --run-dir <run>
 benchmark.py resume --run-dir <run> --retry-failed
 ```
 
-`prepare` 将输入封存在 `input/`，生成 protocol、种子、计划及哈希；不能覆写已有运行目录。不要编辑封存文件。预检检查全部请求组合，不发起推理，不支持时停止且不自动替换。当前 App 二进制优先，随后已安装 App 和 PATH；可用 `--codex` 明确指定。
+`prepare` 要求用户显式提供 `--models`（无内置默认模型列表；支持 `model:effort` 语法，也可配合 `--model-efforts <JSON>` 为不同模型指定异构思考档）。省略 `--efforts` 且未给模型写后缀时，按 `max > xhigh > high` 为每个模型解析其支持的最高思考档（默认不含 `ultra`，仅显式传入 `--efforts ultra`、`model:ultra` 或 `--model-efforts` 时启用；若模型连 `high` 都不支持则直接报错，不自动回落到 `medium/low`）。解析后的逐模型思考档写入 `protocol.json` 的 `model_efforts` 字段，历史 `models × efforts` 协议保持完整兼容。`prepare` 将输入封存在 `input/`，生成 protocol、种子、计划及哈希；不能覆写已有运行目录。不要编辑封存文件。预检按 `schedule` 中的实际 `(model, effort)` 组合核验运行时与能力，不发起推理，不支持时停止且不自动替换。当前 App 二进制优先，随后已安装 App 和 PATH；可用 `--codex` 明确指定。
 
 `--service-tiers` 接受 `default / fast`（也接受协议名 `priority`）；Fast 封存为 `priority`。省略时新建仍只测 Standard，复测继承父批次速度档。显式速度参数产生含档位的协议；旧协议的计划、评分及报告不原地迁移。含 Fast 时仅对本次运行时启用 Fast feature，预检核验模型目录的速度能力，每次请求严格核对线程回执。报告按模型、思考档、速度档分组，给出各指标中位数的 Fast/Standard 对照。目录和回执只能验证客户端可见能力与设置，不能证明网关内部路由或实扣。
 

@@ -9,12 +9,12 @@
 现有 sealed 批次必须具有相同源码并集和指令。以下命令只读旧记录并创建新批次，不发起推理：
 
 ```text
-benchmark.py study-prepare --source-runs <题1批次> <题2批次> <题3批次> <题4批次> --study-dir <新目录> --model gemini-4-neon-xhigh --effort xhigh --cycles 5
+benchmark.py study-prepare --source-runs <题1批次> <题2批次> <题3批次> <题4批次> --study-dir <新目录> --model gemini-4-neon-xhigh [--effort xhigh] --cycles 5
 benchmark.py study-preflight --study-dir <新目录>
 benchmark.py study-status --study-dir <新目录>
 ```
 
-`study-prepare` 复用题面、证据、gold、评分版本及原字节源码，另建源码只读区和每份隔离的 scratch。schedule 按 `cycle → 题目顺序` 封存；每个题目的 repetition 对应同一轮次。普通 Codex 命令和历史批次保持原行为。
+`study-prepare` 复用题面、证据、gold、评分版本及原字节源码，另建源码只读区和每份隔离的 scratch。`--effort` 可省略：省略时按 `max > xhigh > high` 从模型目录解析该模型家族支持的最高档位（如传基名 `gemini-4-neon` 自动解析到 `gemini-4-neon-xhigh / xhigh`；传显式带后缀 slug 则匹配其对应档位；显式传入 `--effort` 时优先按指定值校验）。schedule 按 `cycle → 题目顺序` 封存；每个题目的 repetition 对应同一轮次。普通 Codex 命令和历史批次保持原行为。
 
 零推理预检只证明配置、模型目录、输入和运行时指纹。CLI 没有提供零推理的原生工具执行入口，实际隔离必须由下一步独立付费能力验收证实，不能把配置声明当作通过。
 
